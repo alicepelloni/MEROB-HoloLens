@@ -92,3 +92,9 @@ Assets/com.xrtk.sdk@0.1.18.meta
 *.pfx
 *.pfx.meta
 
+
+/UpgradeLog.htm
+
+/QCAR/
+
+/unityProject.vrmanifest
