@@ -1,160 +1,503 @@
-// PolarisUDPReceiver.cs
-// Unity Editor (PC) first. Compatible with PolarisToUnity_UDP.cpp.
-// CSV: id,valid,qw,qx,qy,qz,tx_m,ty_m,tz_m
-// NOTE: C++ ALREADY converts RH -> LH and millimetres -> metres.
-// Do NOT flip axes or multiply by 0.001 again in Unity.
 
 using System;
 using System.Collections.Concurrent;
-using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
-using System.Text;
 using System.Threading;
 using UnityEngine;
 
 public class PolarisUDPReceiver : MonoBehaviour
 {
     [Header("Rete")]
-    public int port = 5005;
-    public int probeHandle = 2;  // Stesso handle --probe del programma C++
+    public int port = 5006;
+    public string pcIp = "192.168.0.237";
+    public int pcPort = 5001;
+
+    [Header("Polaris Tools")]
+    public int referenceHandle = 1;
+    public int probeHandle = 2;
 
     [Header("Pose relativa R -> S")]
     public Transform trackedObject;
-    public bool trackingValid;
+    public bool trackingValid = false;
     public float timeoutSeconds = 0.35f;
     public bool logEveryPose = false;
 
-    private UdpClient client;
+    [Header("Diagnostica")]
+    public bool referenceVisible;
+    public bool probeVisible;
+    public float packetsPerSecond;
+    public bool logNetworkStatus = true;
+
+    private const int HeaderSize = 20;
+    private const int BlockSize = 76;
+    private const uint MessageType = 20;
+    private const byte HelloCommand = 0x20;
+
+    private UdpClient receiver;
+    private UdpClient sender;
     private Thread receiveThread;
     private volatile bool running;
-    private float lastPacketTime = -999f;
-    private readonly ConcurrentQueue<PosePacket> pending = new ConcurrentQueue<PosePacket>();
 
-    private struct PosePacket
+    private float lastPacketTime = -999f;
+    private float nextHelloTime;
+    private float nextReportTime;
+    private float lastReportTime;
+
+    private int receivedPackets;
+
+    private readonly ConcurrentQueue<FramePacket> pending =
+        new ConcurrentQueue<FramePacket>();
+
+    private readonly ConcurrentQueue<string> networkErrors =
+        new ConcurrentQueue<string>();
+
+    private struct FramePacket
     {
-        public int id;
-        public bool valid;
-        public Quaternion orientation;
-        public Vector3 position;
+        public bool hasReference;
+        public bool hasProbe;
+        public bool referenceValid;
+        public bool probeValid;
+
+        public Matrix4x4 referenceMatrix;
+        public Matrix4x4 probeMatrix;
     }
 
-    void Start()
+    private void Start()
     {
         try
         {
-            client = new UdpClient(port);
-            client.Client.ReceiveTimeout = 250;
+            receiver = new UdpClient(port);
+            receiver.Client.ReceiveTimeout = 250;
+
+            sender = new UdpClient();
+
             running = true;
+
             receiveThread = new Thread(ReceiveLoop);
             receiveThread.IsBackground = true;
             receiveThread.Start();
-            Debug.Log("[Polaris UDP] Listening on port " + port);
+
+            nextHelloTime = 0f;
+            lastReportTime = Time.unscaledTime;
+            nextReportTime = lastReportTime + 2f;
+
+            Debug.Log(
+                "[Polaris UDP] Listening on port " + port
+            );
         }
         catch (Exception ex)
         {
-            Debug.LogError("[Polaris UDP] Unable to open port " + port + ": " + ex.Message);
+            running = false;
+            receiver?.Close();
+            sender?.Close();
+
+            Debug.LogError(
+                "[Polaris UDP] Startup failed: " + ex.Message
+            );
         }
     }
 
+    // ==================================================
+    // UDP RECEIVE THREAD
+    // ==================================================
+
     private void ReceiveLoop()
     {
-        IPEndPoint remote = new IPEndPoint(IPAddress.Any, 0);
+        IPEndPoint remote =
+            new IPEndPoint(IPAddress.Any, 0);
+
         while (running)
         {
             try
             {
-                byte[] bytes = client.Receive(ref remote);
-                string[] fields = Encoding.ASCII.GetString(bytes).Trim().Split(',');
-                if (fields.Length != 9) continue;
+                byte[] data = receiver.Receive(ref remote);
 
-                var culture = CultureInfo.InvariantCulture;
-                int id;
-                int valid;
-                if (!int.TryParse(fields[0], NumberStyles.Integer, culture, out id) ||
-                    !int.TryParse(fields[1], NumberStyles.Integer, culture, out valid) ||
-                    id != probeHandle) continue;
-
-                PosePacket packet = new PosePacket();
-                packet.id = id;
-                packet.valid = valid == 1;
-
-                if (packet.valid)
+                if (TryParsePacket(data, out FramePacket packet))
                 {
-                    // NDI scalar-first (w,x,y,z) -> Unity Quaternion(x,y,z,w)
-                    float qw = float.Parse(fields[2], culture);
-                    float qx = float.Parse(fields[3], culture);
-                    float qy = float.Parse(fields[4], culture);
-                    float qz = float.Parse(fields[5], culture);
-                    packet.orientation = new Quaternion(qx, qy, qz, qw);
-                    packet.position = new Vector3(
-                        float.Parse(fields[6], culture),
-                        float.Parse(fields[7], culture),
-                        float.Parse(fields[8], culture)); // Gia' metri!
+                    pending.Enqueue(packet);
+                    Interlocked.Increment(ref receivedPackets);
                 }
-                pending.Enqueue(packet);
             }
             catch (SocketException ex)
             {
-                if (ex.SocketErrorCode != SocketError.TimedOut && running)
-                    running = false;
+                if (!running)
+                    break;
+
+                if (ex.SocketErrorCode == SocketError.TimedOut)
+                    continue;
+
+                networkErrors.Enqueue(ex.Message);
+                Thread.Sleep(100);
             }
             catch (ObjectDisposedException)
             {
                 break;
             }
-            catch (FormatException)
+            catch (Exception ex)
             {
-                // Pacchetto malformato: lo ignoriamo.
-            }
-            catch (OverflowException)
-            {
-                // Pacchetto malformato: lo ignoriamo.
+                if (!running)
+                    break;
+
+                networkErrors.Enqueue(ex.Message);
+                Thread.Sleep(100);
             }
         }
     }
 
-    void Update()
+    // ==================================================
+    // PARSE BINARY PACKETS FROM PYTHON
+    // ==================================================
+
+    private bool TryParsePacket(
+        byte[] data,
+        out FramePacket packet)
     {
-        PosePacket latest = new PosePacket();
-        bool gotPacket = false;
-        while (pending.TryDequeue(out PosePacket p))
+        packet = new FramePacket();
+
+        if (data == null || data.Length < HeaderSize)
+            return false;
+
+        uint messageType = ReadUInt32BE(data, 0);
+
+        if (messageType != MessageType)
+            return false;
+
+        uint nTools = ReadUInt32BE(data, 8);
+
+        if (nTools > 64 ||
+            data.Length < HeaderSize + (int)nTools * BlockSize)
+            return false;
+
+        for (int i = 0; i < (int)nTools; i++)
         {
-            latest = p;
+            int offset = HeaderSize + i * BlockSize;
+
+            int id = unchecked((int)ReadUInt32LE(data, offset));
+            uint flags = ReadUInt32LE(data, offset + 4);
+
+            if (id != referenceHandle && id != probeHandle)
+                continue;
+
+            bool visible = (flags & 1u) != 0;
+
+            Matrix4x4 matrix = Matrix4x4.identity;
+
+            int matrixOffset = offset + 12;
+
+            for (int c = 0; c < 4; c++)
+            {
+                int o = matrixOffset + c * 16;
+
+                matrix.SetColumn(c, new Vector4(
+                    ReadFloatLE(data, o),
+                    ReadFloatLE(data, o + 4),
+                    ReadFloatLE(data, o + 8),
+                    ReadFloatLE(data, o + 12)
+                ));
+            }
+
+            if (id == referenceHandle)
+            {
+                packet.hasReference = true;
+                packet.referenceValid = visible;
+                packet.referenceMatrix = matrix;
+            }
+
+            if (id == probeHandle)
+            {
+                packet.hasProbe = true;
+                packet.probeValid = visible;
+                packet.probeMatrix = matrix;
+            }
+        }
+
+        return true;
+    }
+
+    // ==================================================
+    // UNITY MAIN THREAD
+    // ==================================================
+
+    private void Update()
+    {
+        SendHello();
+
+        while (networkErrors.TryDequeue(out string error))
+        {
+            Debug.LogWarning(
+                "[Polaris UDP] Network error: " + error
+            );
+        }
+
+        FramePacket latest = new FramePacket();
+        bool gotPacket = false;
+
+        // Keep only the newest received frame.
+        while (pending.TryDequeue(out FramePacket packet))
+        {
+            latest = packet;
             gotPacket = true;
         }
+
         if (gotPacket)
         {
             lastPacketTime = Time.realtimeSinceStartup;
+
+            referenceVisible =
+                latest.hasReference && latest.referenceValid;
+
+            probeVisible =
+                latest.hasProbe && latest.probeValid;
+
             bool wasValid = trackingValid;
-            trackingValid = latest.valid;
+
+            trackingValid = false;
+
+            if (referenceVisible && probeVisible)
+            {
+                // Both matrices are expressed in the
+                // same Polaris coordinate system.
+                //
+                // T_RS = inverse(T_CR) * T_CS
+
+                Matrix4x4 T_RS =
+                    latest.referenceMatrix.inverse *
+                    latest.probeMatrix;
+
+                if (TryMatrixToPose(
+                    T_RS,
+                    out Vector3 relativePosition,
+                    out Quaternion relativeRotation))
+                {
+                    trackingValid = true;
+
+                    if (trackedObject != null)
+                    {
+                        // Preserve the existing MEROB
+                        // local transformation logic.
+
+                        trackedObject.localPosition =
+                            relativePosition;
+
+                        trackedObject.localRotation =
+                            relativeRotation;
+                    }
+
+                    if (logEveryPose)
+                    {
+                        Debug.Log(
+                            "[Polaris UDP] T_RS position: " +
+                            relativePosition.ToString("F4")
+                        );
+                    }
+                }
+            }
 
             if (!wasValid && trackingValid)
-                Debug.Log("[Polaris UDP] Tracking restored");
-            else if (wasValid && !trackingValid)
-                Debug.LogWarning("[Polaris UDP] Tracker missing - pose NOT updated");
-
-            if (trackingValid && trackedObject != null)
             {
-                // Il parent del GameObject rappresenta il reference frame R.
-                trackedObject.localPosition = latest.position;
-                trackedObject.localRotation = latest.orientation;
-                if (logEveryPose)
-                    Debug.Log("[Polaris UDP] T_RS in Unity: " + latest.position);
+                Debug.Log(
+                    "[Polaris UDP] Tracking restored"
+                );
+            }
+            else if (wasValid && !trackingValid)
+            {
+                Debug.LogWarning(
+                    "[Polaris UDP] Tracking lost - " +
+                    "Reference: " + referenceVisible +
+                    ", Probe: " + probeVisible
+                );
             }
         }
-        if (Time.realtimeSinceStartup - lastPacketTime > timeoutSeconds && trackingValid)
+
+        // If packets stop, invalidate the tracking.
+        if (trackingValid &&
+            Time.realtimeSinceStartup - lastPacketTime >
+            timeoutSeconds)
         {
             trackingValid = false;
-            Debug.LogWarning("[Polaris UDP] No packets recently - tracking stale");
+            referenceVisible = false;
+            probeVisible = false;
+
+            Debug.LogWarning(
+                "[Polaris UDP] No packets - tracking stale"
+            );
+        }
+
+        UpdateDiagnostics();
+    }
+
+    // ==================================================
+    // MATRIX -> POSE
+    // ==================================================
+
+    private bool TryMatrixToPose(
+        Matrix4x4 matrix,
+        out Vector3 position,
+        out Quaternion rotation)
+    {
+        position = new Vector3(
+            matrix.m03,
+            matrix.m13,
+            matrix.m23
+        );
+
+        Vector3 up = new Vector3(
+            matrix.m01,
+            matrix.m11,
+            matrix.m21
+        );
+
+        Vector3 forward = new Vector3(
+            matrix.m02,
+            matrix.m12,
+            matrix.m22
+        );
+
+        rotation = Quaternion.identity;
+
+        if (!IsFinite(position) ||
+            !IsFinite(up) ||
+            !IsFinite(forward))
+            return false;
+
+        if (up.sqrMagnitude < 1e-6f ||
+            forward.sqrMagnitude < 1e-6f ||
+            Vector3.Cross(up, forward).sqrMagnitude < 1e-6f)
+            return false;
+
+        rotation = Quaternion.LookRotation(forward, up);
+
+        return true;
+    }
+
+    private static bool IsFinite(Vector3 v)
+    {
+        return !float.IsNaN(v.x) &&
+               !float.IsNaN(v.y) &&
+               !float.IsNaN(v.z) &&
+               !float.IsInfinity(v.x) &&
+               !float.IsInfinity(v.y) &&
+               !float.IsInfinity(v.z);
+    }
+
+    // ==================================================
+    // HELLO: UNITY -> PYTHON
+    // ==================================================
+
+    private void SendHello()
+    {
+        if (sender == null ||
+            string.IsNullOrEmpty(pcIp) ||
+            Time.unscaledTime < nextHelloTime)
+            return;
+
+        nextHelloTime = Time.unscaledTime + 1f;
+
+        try
+        {
+            byte[] hello = { HelloCommand };
+
+            sender.Send(
+                hello,
+                hello.Length,
+                pcIp,
+                pcPort
+            );
+        }
+        catch (Exception ex)
+        {
+            Debug.LogWarning(
+                "[Polaris UDP] HELLO failed: " + ex.Message
+            );
         }
     }
 
-    void OnDestroy()
+    // ==================================================
+    // DIAGNOSTICS
+    // ==================================================
+
+    private void UpdateDiagnostics()
+    {
+        if (Time.unscaledTime < nextReportTime)
+            return;
+
+        float duration = Mathf.Max(
+            Time.unscaledTime - lastReportTime,
+            0.001f
+        );
+
+        int count = Interlocked.Exchange(
+            ref receivedPackets, 0
+        );
+
+        packetsPerSecond = count / duration;
+
+        if (logNetworkStatus)
+        {
+            Debug.Log(
+                "[Polaris UDP] " +
+                packetsPerSecond.ToString("F1") +
+                " packets/s | Reference: " +
+                referenceVisible +
+                " | Probe: " +
+                probeVisible +
+                " | Tracking: " +
+                trackingValid
+            );
+        }
+
+        lastReportTime = Time.unscaledTime;
+        nextReportTime = lastReportTime + 2f;
+    }
+
+    // ==================================================
+    // BINARY DATA HELPERS
+    // ==================================================
+
+    private static uint ReadUInt32BE(byte[] d, int o)
+    {
+        return ((uint)d[o] << 24) |
+               ((uint)d[o + 1] << 16) |
+               ((uint)d[o + 2] << 8) |
+               d[o + 3];
+    }
+
+    private static uint ReadUInt32LE(byte[] d, int o)
+    {
+        return (uint)d[o] |
+               ((uint)d[o + 1] << 8) |
+               ((uint)d[o + 2] << 16) |
+               ((uint)d[o + 3] << 24);
+    }
+
+    private static float ReadFloatLE(byte[] d, int o)
+    {
+        if (BitConverter.IsLittleEndian)
+            return BitConverter.ToSingle(d, o);
+
+        byte[] bytes = {
+            d[o + 3], d[o + 2], d[o + 1], d[o]
+        };
+
+        return BitConverter.ToSingle(bytes, 0);
+    }
+
+    // ==================================================
+    // CLEANUP
+    // ==================================================
+
+    private void OnDestroy()
     {
         running = false;
-        if (client != null) client.Close();
-        if (receiveThread != null && receiveThread.IsAlive)
+
+        receiver?.Close();
+        sender?.Close();
+
+        if (receiveThread != null &&
+            receiveThread.IsAlive)
+        {
             receiveThread.Join(500);
+        }
     }
 }
