@@ -10,7 +10,7 @@ public class PolarisUDPReceiver : MonoBehaviour
 {
     [Header("Rete")]
     public int port = 5006;
-    public string pcIp = "192.168.0.237";
+    public string pcIp = "172.20.10.12";
     public int pcPort = 5001;
 
     [Header("Polaris Tools")]
@@ -26,7 +26,11 @@ public class PolarisUDPReceiver : MonoBehaviour
     [Header("Diagnostica")]
     public bool referenceVisible;
     public bool probeVisible;
+
+    public float rawPacketsPerSecond;
     public float packetsPerSecond;
+    public float rejectedPacketsPerSecond;
+
     public bool logNetworkStatus = true;
 
     private const int HeaderSize = 20;
@@ -44,7 +48,12 @@ public class PolarisUDPReceiver : MonoBehaviour
     private float nextReportTime;
     private float lastReportTime;
 
+    private int rawPackets;
     private int receivedPackets;
+    private int rejectedPackets;
+
+    private bool helloLogged = false;
+    private string lastParseError = "";
 
     private readonly ConcurrentQueue<FramePacket> pending =
         new ConcurrentQueue<FramePacket>();
@@ -56,6 +65,7 @@ public class PolarisUDPReceiver : MonoBehaviour
     {
         public bool hasReference;
         public bool hasProbe;
+
         public bool referenceValid;
         public bool probeValid;
 
@@ -63,8 +73,16 @@ public class PolarisUDPReceiver : MonoBehaviour
         public Matrix4x4 probeMatrix;
     }
 
+    // ==================================================
+    // INITIALIZATION
+    // ==================================================
+
     private void Start()
     {
+        trackingValid = false;
+        referenceVisible = false;
+        probeVisible = false;
+
         try
         {
             receiver = new UdpClient(port);
@@ -79,16 +97,40 @@ public class PolarisUDPReceiver : MonoBehaviour
             receiveThread.Start();
 
             nextHelloTime = 0f;
+
             lastReportTime = Time.unscaledTime;
             nextReportTime = lastReportTime + 2f;
 
             Debug.Log(
+                "[Polaris UDP] Receiver started successfully"
+            );
+
+            Debug.Log(
                 "[Polaris UDP] Listening on port " + port
             );
+
+            Debug.Log(
+                "[Polaris UDP] HELLO destination: " +
+                pcIp + ":" + pcPort
+            );
+
+            Debug.Log(
+                "[Polaris UDP] Reference handle: " +
+                referenceHandle +
+                " | Probe handle: " + probeHandle
+            );
+
+            if (trackedObject == null)
+            {
+                Debug.LogWarning(
+                    "[Polaris UDP] Tracked Object is not assigned"
+                );
+            }
         }
         catch (Exception ex)
         {
             running = false;
+
             receiver?.Close();
             sender?.Close();
 
@@ -113,10 +155,31 @@ public class PolarisUDPReceiver : MonoBehaviour
             {
                 byte[] data = receiver.Receive(ref remote);
 
-                if (TryParsePacket(data, out FramePacket packet))
+                // Count every incoming UDP packet,
+                // independently of the parsing result.
+                Interlocked.Increment(ref rawPackets);
+
+                if (TryParsePacket(
+                    data,
+                    out FramePacket packet,
+                    out string parseError))
                 {
                     pending.Enqueue(packet);
-                    Interlocked.Increment(ref receivedPackets);
+
+                    Interlocked.Increment(
+                        ref receivedPackets
+                    );
+                }
+                else
+                {
+                    Interlocked.Exchange(
+                        ref lastParseError,
+                        parseError
+                    );
+
+                    Interlocked.Increment(
+                        ref rejectedPackets
+                    );
                 }
             }
             catch (SocketException ex)
@@ -127,7 +190,10 @@ public class PolarisUDPReceiver : MonoBehaviour
                 if (ex.SocketErrorCode == SocketError.TimedOut)
                     continue;
 
-                networkErrors.Enqueue(ex.Message);
+                networkErrors.Enqueue(
+                    ex.SocketErrorCode + ": " + ex.Message
+                );
+
                 Thread.Sleep(100);
             }
             catch (ObjectDisposedException)
@@ -140,6 +206,7 @@ public class PolarisUDPReceiver : MonoBehaviour
                     break;
 
                 networkErrors.Enqueue(ex.Message);
+
                 Thread.Sleep(100);
             }
         }
@@ -151,33 +218,80 @@ public class PolarisUDPReceiver : MonoBehaviour
 
     private bool TryParsePacket(
         byte[] data,
-        out FramePacket packet)
+        out FramePacket packet,
+        out string error)
     {
         packet = new FramePacket();
+        error = "";
 
-        if (data == null || data.Length < HeaderSize)
+        if (data == null)
+        {
+            error = "Null UDP packet";
             return false;
+        }
+
+        if (data.Length < HeaderSize)
+        {
+            error =
+                "Packet too short: " +
+                data.Length + " bytes";
+
+            return false;
+        }
 
         uint messageType = ReadUInt32BE(data, 0);
 
         if (messageType != MessageType)
+        {
+            error =
+                "Unexpected message type: " +
+                messageType +
+                " | Expected: " + MessageType;
+
             return false;
+        }
 
         uint nTools = ReadUInt32BE(data, 8);
 
-        if (nTools > 64 ||
-            data.Length < HeaderSize + (int)nTools * BlockSize)
+        if (nTools > 64)
+        {
+            error =
+                "Invalid number of tools: " + nTools;
+
             return false;
+        }
+
+        int expectedSize =
+            HeaderSize + (int)nTools * BlockSize;
+
+        if (data.Length < expectedSize)
+        {
+            error =
+                "Incomplete packet. Received: " +
+                data.Length +
+                " bytes | Expected at least: " +
+                expectedSize;
+
+            return false;
+        }
 
         for (int i = 0; i < (int)nTools; i++)
         {
-            int offset = HeaderSize + i * BlockSize;
+            int offset =
+                HeaderSize + i * BlockSize;
 
-            int id = unchecked((int)ReadUInt32LE(data, offset));
-            uint flags = ReadUInt32LE(data, offset + 4);
+            int id = unchecked(
+                (int)ReadUInt32LE(data, offset)
+            );
 
-            if (id != referenceHandle && id != probeHandle)
+            uint flags =
+                ReadUInt32LE(data, offset + 4);
+
+            if (id != referenceHandle &&
+                id != probeHandle)
+            {
                 continue;
+            }
 
             bool visible = (flags & 1u) != 0;
 
@@ -185,16 +299,22 @@ public class PolarisUDPReceiver : MonoBehaviour
 
             int matrixOffset = offset + 12;
 
+            // Read the homogeneous transformation
+            // matrix in column-major order.
+
             for (int c = 0; c < 4; c++)
             {
                 int o = matrixOffset + c * 16;
 
-                matrix.SetColumn(c, new Vector4(
-                    ReadFloatLE(data, o),
-                    ReadFloatLE(data, o + 4),
-                    ReadFloatLE(data, o + 8),
-                    ReadFloatLE(data, o + 12)
-                ));
+                matrix.SetColumn(
+                    c,
+                    new Vector4(
+                        ReadFloatLE(data, o),
+                        ReadFloatLE(data, o + 4),
+                        ReadFloatLE(data, o + 8),
+                        ReadFloatLE(data, o + 12)
+                    )
+                );
             }
 
             if (id == referenceHandle)
@@ -221,6 +341,9 @@ public class PolarisUDPReceiver : MonoBehaviour
 
     private void Update()
     {
+        if (!running)
+            return;
+
         SendHello();
 
         while (networkErrors.TryDequeue(out string error))
@@ -234,6 +357,7 @@ public class PolarisUDPReceiver : MonoBehaviour
         bool gotPacket = false;
 
         // Keep only the newest received frame.
+
         while (pending.TryDequeue(out FramePacket packet))
         {
             latest = packet;
@@ -245,10 +369,12 @@ public class PolarisUDPReceiver : MonoBehaviour
             lastPacketTime = Time.realtimeSinceStartup;
 
             referenceVisible =
-                latest.hasReference && latest.referenceValid;
+                latest.hasReference &&
+                latest.referenceValid;
 
             probeVisible =
-                latest.hasProbe && latest.probeValid;
+                latest.hasProbe &&
+                latest.probeValid;
 
             bool wasValid = trackingValid;
 
@@ -259,7 +385,10 @@ public class PolarisUDPReceiver : MonoBehaviour
                 // Both matrices are expressed in the
                 // same Polaris coordinate system.
                 //
-                // T_RS = inverse(T_CR) * T_CS
+                // T_RS = inverse(T_PR) * T_PS
+                //
+                // Preserve the original MEROB
+                // transformation pipeline.
 
                 Matrix4x4 T_RS =
                     latest.referenceMatrix.inverse *
@@ -274,9 +403,6 @@ public class PolarisUDPReceiver : MonoBehaviour
 
                     if (trackedObject != null)
                     {
-                        // Preserve the existing MEROB
-                        // local transformation logic.
-
                         trackedObject.localPosition =
                             relativePosition;
 
@@ -288,7 +414,10 @@ public class PolarisUDPReceiver : MonoBehaviour
                     {
                         Debug.Log(
                             "[Polaris UDP] T_RS position: " +
-                            relativePosition.ToString("F4")
+                            relativePosition.ToString("F4") +
+                            " | Rotation: " +
+                            relativeRotation.eulerAngles
+                                .ToString("F2")
                         );
                     }
                 }
@@ -303,25 +432,32 @@ public class PolarisUDPReceiver : MonoBehaviour
             else if (wasValid && !trackingValid)
             {
                 Debug.LogWarning(
-                    "[Polaris UDP] Tracking lost - " +
-                    "Reference: " + referenceVisible +
-                    ", Probe: " + probeVisible
+                    "[Polaris UDP] Tracking lost" +
+                    " | Reference: " + referenceVisible +
+                    " | Probe: " + probeVisible
                 );
             }
         }
 
-        // If packets stop, invalidate the tracking.
-        if (trackingValid &&
-            Time.realtimeSinceStartup - lastPacketTime >
+        // Invalidate tracking when no correctly parsed
+        // packets have arrived within the timeout.
+
+        if (Time.realtimeSinceStartup - lastPacketTime >
             timeoutSeconds)
         {
+            if (trackingValid ||
+                referenceVisible ||
+                probeVisible)
+            {
+                Debug.LogWarning(
+                    "[Polaris UDP] No recent valid packets" +
+                    " - tracking stale"
+                );
+            }
+
             trackingValid = false;
             referenceVisible = false;
             probeVisible = false;
-
-            Debug.LogWarning(
-                "[Polaris UDP] No packets - tracking stale"
-            );
         }
 
         UpdateDiagnostics();
@@ -359,14 +495,21 @@ public class PolarisUDPReceiver : MonoBehaviour
         if (!IsFinite(position) ||
             !IsFinite(up) ||
             !IsFinite(forward))
+        {
             return false;
+        }
 
         if (up.sqrMagnitude < 1e-6f ||
             forward.sqrMagnitude < 1e-6f ||
             Vector3.Cross(up, forward).sqrMagnitude < 1e-6f)
+        {
             return false;
+        }
 
-        rotation = Quaternion.LookRotation(forward, up);
+        rotation = Quaternion.LookRotation(
+            forward,
+            up
+        );
 
         return true;
     }
@@ -390,7 +533,9 @@ public class PolarisUDPReceiver : MonoBehaviour
         if (sender == null ||
             string.IsNullOrEmpty(pcIp) ||
             Time.unscaledTime < nextHelloTime)
+        {
             return;
+        }
 
         nextHelloTime = Time.unscaledTime + 1f;
 
@@ -404,17 +549,31 @@ public class PolarisUDPReceiver : MonoBehaviour
                 pcIp,
                 pcPort
             );
+
+            if (!helloLogged)
+            {
+                Debug.Log(
+                    "[Polaris UDP] HELLO sent to " +
+                    pcIp + ":" + pcPort +
+                    " | Command: 0x20"
+                );
+
+                helloLogged = true;
+            }
         }
         catch (Exception ex)
         {
+            helloLogged = false;
+
             Debug.LogWarning(
-                "[Polaris UDP] HELLO failed: " + ex.Message
+                "[Polaris UDP] HELLO failed: " +
+                ex.Message
             );
         }
     }
 
     // ==================================================
-    // DIAGNOSTICS
+    // NETWORK DIAGNOSTICS
     // ==================================================
 
     private void UpdateDiagnostics()
@@ -427,24 +586,81 @@ public class PolarisUDPReceiver : MonoBehaviour
             0.001f
         );
 
-        int count = Interlocked.Exchange(
+        int rawCount = Interlocked.Exchange(
+            ref rawPackets, 0
+        );
+
+        int validCount = Interlocked.Exchange(
             ref receivedPackets, 0
         );
 
-        packetsPerSecond = count / duration;
+        int rejectedCount = Interlocked.Exchange(
+            ref rejectedPackets, 0
+        );
+
+        rawPacketsPerSecond = rawCount / duration;
+
+        packetsPerSecond = validCount / duration;
+
+        rejectedPacketsPerSecond =
+            rejectedCount / duration;
 
         if (logNetworkStatus)
         {
             Debug.Log(
                 "[Polaris UDP] " +
+
+                "RAW: " +
+                rawPacketsPerSecond.ToString("F1") +
+                " packets/s" +
+
+                " | PARSED: " +
                 packetsPerSecond.ToString("F1") +
-                " packets/s | Reference: " +
+
+                " | REJECTED: " +
+                rejectedPacketsPerSecond.ToString("F1") +
+
+                " | Reference: " +
                 referenceVisible +
+
                 " | Probe: " +
                 probeVisible +
+
                 " | Tracking: " +
                 trackingValid
             );
+
+            if (rawCount == 0)
+            {
+                Debug.LogWarning(
+                    "[Polaris UDP] No UDP packets received" +
+                    " on port " + port
+                );
+            }
+
+            if (rejectedCount > 0)
+            {
+                string parseError = Interlocked.CompareExchange(
+                    ref lastParseError,
+                    null,
+                    null
+                );
+
+                Debug.LogWarning(
+                    "[Polaris UDP] Packet parsing error: " +
+                    parseError
+                );
+            }
+
+            if (validCount > 0 &&
+                (!referenceVisible || !probeVisible))
+            {
+                Debug.LogWarning(
+                    "[Polaris UDP] Packets received," +
+                    " but one or both tracking tools" +
+                    " are missing or not visible."
+                );
+            }
         }
 
         lastReportTime = Time.unscaledTime;
@@ -474,10 +690,16 @@ public class PolarisUDPReceiver : MonoBehaviour
     private static float ReadFloatLE(byte[] d, int o)
     {
         if (BitConverter.IsLittleEndian)
+        {
             return BitConverter.ToSingle(d, o);
+        }
 
-        byte[] bytes = {
-            d[o + 3], d[o + 2], d[o + 1], d[o]
+        byte[] bytes =
+        {
+            d[o + 3],
+            d[o + 2],
+            d[o + 1],
+            d[o]
         };
 
         return BitConverter.ToSingle(bytes, 0);
@@ -499,5 +721,9 @@ public class PolarisUDPReceiver : MonoBehaviour
         {
             receiveThread.Join(500);
         }
+
+        trackingValid = false;
+        referenceVisible = false;
+        probeVisible = false;
     }
 }
