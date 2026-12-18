@@ -1,0 +1,45 @@
+{
+  "session": "8b3fc4b672644c4e8b6350577170242d",
+  "status": "COMPLETE",
+  "axes_right_away_up": [
+    "+X",
+    "-Y",
+    "+Z"
+  ],
+  "static_holds_completed": 50,
+  "hold_restarts_tracking_gap": 0,
+  "visits_per_tick": {
+    "1": 5,
+    "2": 5,
+    "3": 5,
+    "4": 5,
+    "5": 5,
+    "6": 5,
+    "7": 5,
+    "8": 5,
+    "9": 5,
+    "10": 5
+  },
+  "csv_matches_report_counts": true,
+  "static_samples": {
+    "n": 1904,
+    "mean_mm": 3.467421157563025,
+    "rms_mm": 3.666026714368754,
+    "max_mm": 6.740352,
+    "sd_mm": 1.1905825737617304
+  },
+  "static_stop_mean_positions": {
+    "n": 50,
+    "mean_mm": 3.455593771390059,
+    "rms_mm": 3.6558578336593857,
+    "max_mm": 6.538421653421182,
+    "sd_mm": 1.2055010758757867
+  },
+  "dynamic_transit_samples": {
+    "n": 7984,
+    "mean_mm": 2.238379656813627,
+    "rms_mm": 2.403673001236794,
+    "max_mm": 26.37769,
+    "sd_mm": 0.8760117154678411
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "session": "63c0d7e900ab44299aee25527b4cf8d1",
+  "kind": "completed",
+  "text": "9 CAL / 6 VAL\nFRE RMS: 1.07 mm\nTRE mean / RMS / max (mm)\n1.26 / 1.27 / 1.49\nLOOP trans. mean / RMS / max (mm)\n1.26 / 1.27 / 1.49\nLOOP rot. mean / RMS / max (deg)\n0.77 / 0.81 / 1.07\nLOCAL FRAME UNVERIFIED",
+  "csv": "phase,index,fre_mm,tre_mm,loop_translation_mm,loop_rotation_deg\r\ncalibration,1,0.503977,,,\r\ncalibration,2,0.461660,,,\r\ncalibration,3,1.586753,,,\r\ncalibration,4,0.961820,,,\r\ncalibration,5,0.358450,,,\r\ncalibration,6,0.650745,,,\r\ncalibration,7,0.808638,,,\r\ncalibration,8,2.031242,,,\r\ncalibration,9,1.054571,,,\r\nsummary,FRE_RMS,1.072583,,,\r\nvalidation,1,,1.251786,1.251663,0.945425\r\nvalidation,2,,1.133414,1.133416,0.949555\r\nvalidation,3,,1.271881,1.271745,0.618021\r\nvalidation,4,,1.443763,1.443728,0.658489\r\nvalidation,5,,0.978795,0.978812,0.377423\r\nvalidation,6,,1.486609,1.486523,1.068250\r\nsummary,MEAN,,1.261041,1.260981,0.769527\r\nsummary,RMS,,1.272908,1.272845,0.805672\r\nsummary,MAX,,1.486609,1.486523,1.068250\r\n",
+  "localFrameVerified": false
+}

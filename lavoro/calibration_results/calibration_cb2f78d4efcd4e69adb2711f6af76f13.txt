@@ -1,0 +1,12 @@
+Status: completed
+Session: cb2f78d4efcd4e69adb2711f6af76f13
+Local frame verified: False
+9 CAL / 6 VAL
+FRE RMS: 0.62 mm
+TRE mean / RMS / max (mm)
+1.26 / 1.35 / 1.71
+LOOP trans. mean / RMS / max (mm)
+1.26 / 1.35 / 1.71
+LOOP rot. mean / RMS / max (deg)
+121.11 / 121.12 / 121.87
+LOCAL FRAME UNVERIFIED
