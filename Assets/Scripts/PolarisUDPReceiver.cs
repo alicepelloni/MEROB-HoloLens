@@ -1,9 +1,9 @@
-
 using System;
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
 using System.Threading;
+using Stopwatch = System.Diagnostics.Stopwatch;
 using UnityEngine;
 
 public class PolarisUDPReceiver : MonoBehaviour
@@ -20,6 +20,8 @@ public class PolarisUDPReceiver : MonoBehaviour
     [Header("Pose relativa R -> S")]
     public Transform trackedObject;
     public bool trackingValid = false;
+    // Monotonic counter of valid poses actually applied in Update.
+    public ulong AppliedPoseVersion { get; private set; }
     public float timeoutSeconds = 0.35f;
     public bool logEveryPose = false;
 
@@ -33,6 +35,15 @@ public class PolarisUDPReceiver : MonoBehaviour
 
     public bool logNetworkStatus = true;
 
+    [Header("Latency diagnostics (runtime)")]
+    public float unityFramesPerSecond;
+    public float appliedPosesPerSecond;
+    public float overwrittenFramesPerSecond;
+    public float outOfOrderPacketsPerSecond;
+    public float lastAppliedPacketAgeMs = -1f;
+    public float meanPacketAgeMs = -1f;
+    public float maxPacketAgeMs = -1f;
+
     private const int HeaderSize = 20;
     private const int BlockSize = 76;
     private const uint MessageType = 20;
@@ -43,7 +54,12 @@ public class PolarisUDPReceiver : MonoBehaviour
     private Thread receiveThread;
     private volatile bool running;
 
-    private float lastPacketTime = -999f;
+    // Monotonic time on HoloLens, independent of Unity frame rate.
+    private double lastPacketTime = double.NegativeInfinity;
+    private static double MonotonicSeconds()
+    {
+        return (double)Stopwatch.GetTimestamp() / Stopwatch.Frequency;
+    }
     private float nextHelloTime;
     private float nextReportTime;
     private float lastReportTime;
@@ -55,14 +71,31 @@ public class PolarisUDPReceiver : MonoBehaviour
     private bool helloLogged = false;
     private string lastParseError = "";
 
-    private readonly ConcurrentQueue<FramePacket> pending =
-        new ConcurrentQueue<FramePacket>();
+    // Single-slot mailbox: newer frames overwrite unconsumed frames.
+    // Keep both tool matrices in the same frame, under the same lock.
+    private readonly object frameLock = new object();
+    private FramePacket latestFrame;
+    private bool hasLatestFrame;
+    private bool haveSequence;
+    private uint lastSequence;
+    private double lastAcceptedTime = double.NegativeInfinity;
+    private const double SequenceRestartSeconds = 1.0;
+
+    private int overwrittenFrames;
+    private int outOfOrderPackets;
+    private int unityFrames;
+    private int appliedPoses;
+    private int ageSamples;
+    private double packetAgeSumMs;
+    private float packetAgeMaxMs;
 
     private readonly ConcurrentQueue<string> networkErrors =
         new ConcurrentQueue<string>();
 
     private struct FramePacket
     {
+        public uint sequence;
+        public double receivedAt;
         public bool hasReference;
         public bool hasProbe;
 
@@ -154,6 +187,7 @@ public class PolarisUDPReceiver : MonoBehaviour
             try
             {
                 byte[] data = receiver.Receive(ref remote);
+                double receivedAt = MonotonicSeconds();
 
                 // Count every incoming UDP packet,
                 // independently of the parsing result.
@@ -164,11 +198,30 @@ public class PolarisUDPReceiver : MonoBehaviour
                     out FramePacket packet,
                     out string parseError))
                 {
-                    pending.Enqueue(packet);
+                    packet.receivedAt = receivedAt;
+                    lock (frameLock)
+                    {
+                        // Sequence comparison also handles uint wraparound.
+                        // After a quiet interval allow a restarted sender.
+                        if (haveSequence &&
+                            receivedAt - lastAcceptedTime < SequenceRestartSeconds &&
+                            unchecked((int)(packet.sequence - lastSequence)) <= 0)
+                        {
+                            Interlocked.Increment(ref outOfOrderPackets);
+                            continue;
+                        }
 
-                    Interlocked.Increment(
-                        ref receivedPackets
-                    );
+                        haveSequence = true;
+                        lastSequence = packet.sequence;
+                        lastAcceptedTime = receivedAt;
+
+                        if (hasLatestFrame)
+                            Interlocked.Increment(ref overwrittenFrames);
+
+                        latestFrame = packet;
+                        hasLatestFrame = true;
+                        Interlocked.Increment(ref receivedPackets);
+                    }
                 }
                 else
                 {
@@ -251,6 +304,7 @@ public class PolarisUDPReceiver : MonoBehaviour
             return false;
         }
 
+        packet.sequence = ReadUInt32BE(data, 4);
         uint nTools = ReadUInt32BE(data, 8);
 
         if (nTools > 64)
@@ -344,6 +398,7 @@ public class PolarisUDPReceiver : MonoBehaviour
         if (!running)
             return;
 
+        unityFrames++;
         SendHello();
 
         while (networkErrors.TryDequeue(out string error))
@@ -354,19 +409,35 @@ public class PolarisUDPReceiver : MonoBehaviour
         }
 
         FramePacket latest = new FramePacket();
-        bool gotPacket = false;
+        bool gotPacket;
 
-        // Keep only the newest received frame.
-
-        while (pending.TryDequeue(out FramePacket packet))
+        // Take at most one frame per Unity Update; never drain a pose queue.
+        lock (frameLock)
         {
-            latest = packet;
-            gotPacket = true;
+            gotPacket = hasLatestFrame;
+            if (gotPacket)
+            {
+                latest = latestFrame;
+                hasLatestFrame = false;
+            }
         }
 
         if (gotPacket)
         {
-            lastPacketTime = Time.realtimeSinceStartup;
+            lastPacketTime = latest.receivedAt;
+            // Measure local receive-to-consume delay, NOT full network latency.
+            float ageMs = (float)((MonotonicSeconds() - lastPacketTime) * 1000.0);
+            ageSamples++;
+            packetAgeSumMs += ageMs;
+            packetAgeMaxMs = Mathf.Max(packetAgeMaxMs, ageMs);
+
+            // Never apply a stale pose, even after a long Unity frame stall.
+            if (ageMs > timeoutSeconds * 1000f)
+                gotPacket = false;
+        }
+
+        if (gotPacket)
+        {
 
             referenceVisible =
                 latest.hasReference &&
@@ -408,6 +479,11 @@ public class PolarisUDPReceiver : MonoBehaviour
 
                         trackedObject.localRotation =
                             relativeRotation;
+
+                        appliedPoses++;
+                        AppliedPoseVersion++;
+                        lastAppliedPacketAgeMs = (float)((MonotonicSeconds() -
+                            latest.receivedAt) * 1000.0);
                     }
 
                     if (logEveryPose)
@@ -442,8 +518,7 @@ public class PolarisUDPReceiver : MonoBehaviour
         // Invalidate tracking when no correctly parsed
         // packets have arrived within the timeout.
 
-        if (Time.realtimeSinceStartup - lastPacketTime >
-            timeoutSeconds)
+        if (MonotonicSeconds() - lastPacketTime > timeoutSeconds)
         {
             if (trackingValid ||
                 referenceVisible ||
@@ -605,6 +680,18 @@ public class PolarisUDPReceiver : MonoBehaviour
         rejectedPacketsPerSecond =
             rejectedCount / duration;
 
+        unityFramesPerSecond = unityFrames / duration;
+        appliedPosesPerSecond = appliedPoses / duration;
+        overwrittenFramesPerSecond = Interlocked.Exchange(ref overwrittenFrames, 0) / duration;
+        outOfOrderPacketsPerSecond = Interlocked.Exchange(ref outOfOrderPackets, 0) / duration;
+        meanPacketAgeMs = ageSamples > 0 ? (float)(packetAgeSumMs / ageSamples) : -1f;
+        maxPacketAgeMs = ageSamples > 0 ? packetAgeMaxMs : -1f;
+        unityFrames = 0;
+        appliedPoses = 0;
+        ageSamples = 0;
+        packetAgeSumMs = 0.0;
+        packetAgeMaxMs = 0f;
+
         if (logNetworkStatus)
         {
             Debug.Log(
@@ -614,11 +701,18 @@ public class PolarisUDPReceiver : MonoBehaviour
                 rawPacketsPerSecond.ToString("F1") +
                 " packets/s" +
 
-                " | PARSED: " +
+                " | ACCEPTED: " +
                 packetsPerSecond.ToString("F1") +
 
                 " | REJECTED: " +
                 rejectedPacketsPerSecond.ToString("F1") +
+
+                " | FPS: " + unityFramesPerSecond.ToString("F1") +
+                " | APPLIED/s: " + appliedPosesPerSecond.ToString("F1") +
+                " | OVERWRITTEN/s: " + overwrittenFramesPerSecond.ToString("F1") +
+                " | OUT OF ORDER/s: " + outOfOrderPacketsPerSecond.ToString("F1") +
+                " | LOCAL AGE mean/max (ms): " + meanPacketAgeMs.ToString("F1") +
+                "/" + maxPacketAgeMs.ToString("F1") +
 
                 " | Reference: " +
                 referenceVisible +

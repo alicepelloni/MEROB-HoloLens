@@ -1,5 +1,4 @@
 using System;
-using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -14,6 +13,7 @@ public class CalibrationManager : MonoBehaviour
     public TMP_Text statusText;
     public GameObject calibrationUI;
     public GameObject startCalibrationButton;
+    public GameObject navigationUI;
 
     [Header("Compact Menu - Active Text")]
     public float activeStatusY = -0.0175f;
@@ -50,8 +50,8 @@ public class CalibrationManager : MonoBehaviour
     public float maxTrainingRmsMeters = 0.015f;
     public float maxValidationRmsMeters = 0.020f;
 
-    [Header("Banner")]
-    public float successMessageSeconds = 60.0f;
+    [Header("CT Registration")]
+    public QRDetectionManager qrDetectionManager;
 
     [Header("Calibration Reports")]
     public bool sendReportsToPC = true;
@@ -117,7 +117,7 @@ public class CalibrationManager : MonoBehaviour
 
     private float trainingRms;
 
-    private Coroutine hideBannerRoutine;
+    private bool waitingForQrRegistration;
 
     // --------------------------------------------------
     // INITIALIZATION
@@ -127,8 +127,12 @@ public class CalibrationManager : MonoBehaviour
     {
         HasCalibration = false;
         WorldFromPolarisUnity = Matrix4x4.identity;
+        ResetQrStage();
 
         ResetCalibrationTransform();
+
+        if (navigationUI != null)
+            navigationUI.SetActive(false);
 
         if (calibrationUI != null)
             calibrationUI.SetActive(true);
@@ -147,11 +151,10 @@ public class CalibrationManager : MonoBehaviour
         if (state == State.Collecting || state == State.Validating)
             return;
 
-        if (hideBannerRoutine != null)
-        {
-            StopCoroutine(hideBannerRoutine);
-            hideBannerRoutine = null;
-        }
+        ResetQrStage();
+
+        if (navigationUI != null)
+            navigationUI.SetActive(false);
 
         if (calibrationUI != null)
             calibrationUI.SetActive(true);
@@ -211,6 +214,17 @@ public class CalibrationManager : MonoBehaviour
 
     private void Update()
     {
+        if (state == State.Completed)
+        {
+            if (waitingForQrRegistration && HasCalibration &&
+                qrDetectionManager != null &&
+                qrDetectionManager.RegistrationCompleted)
+            {
+                FinishQrStage();
+            }
+            return;
+        }
+
         if (state != State.Collecting &&
             state != State.Validating)
             return;
@@ -683,32 +697,9 @@ public class CalibrationManager : MonoBehaviour
         WorldFromPolarisUnity = estimatedTransform;
         HasCalibration = true;
         state = State.Completed;
-        // Same small menu, with the Start button hidden and its space
-        // available for the compact result summary.
-        SetCompactMenuLayout(true);
-        Show(
-            "COMPLETED - " + source.Count + "+" + n + "\n" +
-            "FRE RMS: " + Mm(trainingRms) + " mm\n" +
-            "MEAN / RMS / MAX\n" +
-            "TRE mm: " + Mm(treMean) + " / " +
-                Mm(validationRms) + " / " + Mm(treMax) + "\n" +
-            "Loop mm: " + Mm(loopTransMean) + " / " +
-                Mm(loopTransRms) + " / " + Mm(loopTransMax) + "\n" +
-            "Loop deg: " + loopRotMean.ToString("F2") + " / " +
-                loopRotRms.ToString("F2") + " / " + loopRotMax.ToString("F2") +
-            (alignmentVerifiedForSession ? "" : "\nFRAME UNVERIFIED")
-        );
-
-        if (calibrationUI != null)
-        {
-            // Zero means keep the result visible until the next session.
-            if (successMessageSeconds > 0f)
-                hideBannerRoutine = StartCoroutine(HideBannerAfterSuccess());
-        }
-        else
-            Debug.LogWarning("[Calibration] CalibrationUI not assigned.");
-
+        // Report the Polaris registration independently of the QR stage.
         SendCalibrationReport("completed", metrics, true);
+        BeginQrStage();
     }
 
     // --------------------------------------------------
@@ -831,6 +822,7 @@ public class CalibrationManager : MonoBehaviour
     {
         state = State.Failed;
         holding = false;
+        ResetQrStage();
 
         HasCalibration = false;
         WorldFromPolarisUnity = Matrix4x4.identity;
@@ -838,6 +830,9 @@ public class CalibrationManager : MonoBehaviour
         ResetCalibrationTransform();
 
         // Keep banner visible for another attempt.
+        if (navigationUI != null)
+            navigationUI.SetActive(false);
+
         if (calibrationUI != null)
             calibrationUI.SetActive(true);
 
@@ -857,27 +852,54 @@ public class CalibrationManager : MonoBehaviour
     }
 
     // --------------------------------------------------
-    // CLOSE BANNER AFTER SUCCESS
+    // QR REGISTRATION AND NAVIGATION UI
     // --------------------------------------------------
 
-    private IEnumerator HideBannerAfterSuccess()
+    private void ResetQrStage()
     {
-        yield return new WaitForSecondsRealtime(
-            Mathf.Max(0f, successMessageSeconds)
-        );
+        waitingForQrRegistration = false;
+        if (qrDetectionManager != null)
+            qrDetectionManager.CancelRegistration();
+    }
 
-        if (state == State.Completed &&
-            HasCalibration &&
-            calibrationUI != null)
+    private void BeginQrStage()
+    {
+        if (navigationUI != null)
+            navigationUI.SetActive(false);
+        if (calibrationUI != null)
+            calibrationUI.SetActive(true);
+
+        SetCompactMenuLayout(true);
+        Show("POSITION CALIBRATION SUCCESS" +
+            (alignmentVerifiedForSession ? "" : "\nFRAME UNVERIFIED") +
+            "\nLOOK AT QR CODE\nWAITING FOR CT REGISTRATION");
+
+        waitingForQrRegistration =
+            qrDetectionManager != null && qrDetectionManager.BeginRegistration();
+
+        if (!waitingForQrRegistration)
         {
-            calibrationUI.SetActive(false);
-
-            Debug.Log(
-                "[Calibration] Banner closed automatically."
-            );
+            Debug.LogError("[Calibration] QR registration could not start. Check Inspector references.");
+            SetCompactMenuLayout(false);
+            Show("QR SETUP ERROR\nPRESS START TO RESTART");
         }
+    }
 
-        hideBannerRoutine = null;
+    private void FinishQrStage()
+    {
+        waitingForQrRegistration = false;
+
+        if (calibrationUI != null)
+            calibrationUI.SetActive(false);
+        else
+            Debug.LogWarning("[Calibration] CalibrationUI not assigned.");
+
+        if (navigationUI != null)
+            navigationUI.SetActive(true);
+        else
+            Debug.LogWarning("[Calibration] NavigationUI not assigned.");
+
+        Debug.Log("[Calibration] Polaris and QR registration completed. Navigation UI enabled.");
     }
 
     // --------------------------------------------------
